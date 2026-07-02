@@ -1,0 +1,266 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Fast verification — lint, typecheck, unit tests, build. Should gate merges.
+  # No services, no database, no migrations. Pure code health.
+  verify:
+    runs-on: ubuntu-latest
+
+    defaults:
+      run:
+        working-directory: app
+
+    env:
+      NODE_ENV: test
+      # Dummy URL — verify has no Postgres, but the Prisma client singleton
+      # requires the env var to instantiate (delegate-existence tests don't
+      # actually connect).
+      DATABASE_URL: postgresql://verify:verify@localhost:5432/verify?schema=public
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Security audit
+        run: npm audit --audit-level=high
+
+      - name: Prisma validate
+        run: npm run prisma:validate
+
+      - name: Prisma generate
+        run: npm run prisma:generate
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Test with coverage
+        # json-summary + jest-results.json feed the public status publish below;
+        # CLI reporters replace the config list, so re-add text-summary for logs.
+        run: npm run test:coverage -- --coverageReporters=json-summary --coverageReporters=text-summary --json --outputFile=jest-results.json
+
+      - name: Build
+        run: npm run build
+
+      # Publishes aggregate test/coverage numbers (no source, no details) to the
+      # public OliverBarbeau/golemtek-ci-status repo, which barbeau.dev reads to
+      # show verified engineering stats. Skips silently when the token secret is
+      # absent; never fails the pipeline.
+      - name: Publish public CI status
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        continue-on-error: true
+        env:
+          STATUS_REPO_TOKEN: ${{ secrets.STATUS_REPO_TOKEN }}
+        run: |
+          if [ -z "$STATUS_REPO_TOKEN" ]; then
+            echo "STATUS_REPO_TOKEN not set; skipping public status publish."
+            exit 0
+          fi
+          cat > extract-status.js <<'EOF'
+          const fs = require('fs');
+          const results = JSON.parse(fs.readFileSync('jest-results.json', 'utf8'));
+          const cov = JSON.parse(fs.readFileSync('coverage/coverage-summary.json', 'utf8'));
+          const status = {
+            tests: results.numPassedTests,
+            suites: results.numTotalTestSuites,
+            lineCoveragePct: cov.total.lines.pct,
+            commit: (process.env.GITHUB_SHA || '').slice(0, 7),
+            updatedAt: new Date().toISOString().slice(0, 10),
+          };
+          fs.writeFileSync('public-status.json', JSON.stringify(status, null, 2) + '\n');
+          console.log('Publishing status:', JSON.stringify(status));
+          EOF
+          node extract-status.js
+          git clone --depth 1 "https://x-access-token:${STATUS_REPO_TOKEN}@github.com/OliverBarbeau/golemtek-ci-status.git" /tmp/status-repo
+          cp public-status.json /tmp/status-repo/status.json
+          mkdir -p /tmp/status-repo/pipeline
+          cp ../.github/workflows/ci.yml /tmp/status-repo/pipeline/ci.yml
+          cd /tmp/status-repo
+          git config user.name "golemtek-ci"
+          git config user.email "ci@golemtek.com"
+          git add -A
+          git diff --cached --quiet || { git commit -m "ci: status from golemtek main @${GITHUB_SHA:0:7}"; git push; }
+
+  # Integration tests — talks to a real Postgres, runs migrations, exercises
+  # the tRPC + Prisma stack. Slower; do not gate merges on this.
+  integration:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gmtool_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    defaults:
+      run:
+        working-directory: app
+
+    env:
+      NODE_ENV: test
+      AUTH_URL: http://localhost:3000
+      AUTH_SECRET: ci_dummy_secret_do_not_use
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/gmtool_test?schema=public
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Prisma generate
+        run: npm run prisma:generate
+
+      - name: Apply migrations
+        run: npx prisma migrate deploy --config prisma/prisma.config.ts
+
+      # Surfaces drift between prisma/schema.prisma and the migrations
+      # directory. Currently advisory only — there is substantial pre-existing
+      # drift (search-vector defaults, dropped columns without DROP migrations,
+      # etc.) being tracked separately. Flip to gating once the slate is clean.
+      - name: Detect schema-migration drift (advisory)
+        continue-on-error: true
+        run: |
+          set +e
+          npx prisma migrate diff \
+            --from-config-datasource \
+            --to-schema prisma/schema.prisma \
+            --config prisma/prisma.config.ts \
+            --exit-code
+          status=$?
+          if [ $status -eq 0 ]; then
+            echo "No schema drift detected"
+            exit 0
+          fi
+          echo ""
+          echo "::warning::Schema is ahead of migrations. SQL that would close the gap:"
+          echo "----------------------------------------------------------------------"
+          npx prisma migrate diff \
+            --from-config-datasource \
+            --to-schema prisma/schema.prisma \
+            --config prisma/prisma.config.ts \
+            --script
+          echo "----------------------------------------------------------------------"
+          echo "::warning::Fix by running 'npx prisma migrate dev --name <descriptive-name>' locally, then commit the new migration."
+          # advisory — don't fail the job
+          exit 0
+
+      - name: Integration Tests
+        run: npm run test:integration
+
+  # End-to-end tests with Playwright. Slowest; runs against a built+seeded app.
+  # Advisory only — should not gate merges. Useful as a post-merge signal.
+  e2e:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: gmtool_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=5
+
+    defaults:
+      run:
+        working-directory: app
+
+    env:
+      NODE_ENV: test
+      AUTH_URL: http://localhost:3000
+      AUTH_SECRET: ci_dummy_secret_do_not_use
+      DATABASE_URL: postgresql://postgres:postgres@localhost:5432/gmtool_test?schema=public
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - name: Install
+        run: npm ci
+
+      - name: Prisma generate
+        run: npm run prisma:generate
+
+      - name: Apply migrations
+        run: npx prisma migrate deploy --config prisma/prisma.config.ts
+
+      - name: Build
+        run: npm run build
+
+      - name: Install Playwright Browsers
+        run: npx playwright install chromium --with-deps
+
+      - name: Seed Database
+        run: npm run db:seed
+
+      - name: Run E2E Tests
+        run: npm run test:e2e
+
+      - name: Upload Playwright Report
+        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        with:
+          name: playwright-report
+          path: app/playwright-report/
+          retention-days: 7
+
+      - name: Upload Playwright Results
+        uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: playwright-results
+          path: app/playwright-results/
+          retention-days: 7
